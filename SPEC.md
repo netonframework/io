@@ -1951,3 +1951,12 @@ Windows）共 11 项全部通过，是 io 的 CI 第一次全部通过。提交�
   200 个数据报逐个接收齐全；缓冲区设置；关闭唤醒挂起的接收；超长数据报按已发送处理。JVM 全量 130 个、macOS 163 个，唯一失败
   `LookupHostTest.unknownHost` 是本机 Clash 的 fake-IP DNS（不存在的名字解析到 198.18.0.45），与本改动无关，CI 不受影响。
 
+
+
+## 38. Kotlin 2.5 与有界准入
+
+Admission 限制等待人数，超出立即拒绝。限时获取和作用域式使用必须处理超时返回与许可交接竞争，提供等待、超时、拒绝、取消和当前占用计数。IO 流仍由连接所有者限制帧长和连接数。
+
+资源由所属作用域清理。取消原样向上传播，已开始的副作用须由业务对账。指标仅记录有限阶段、结果或资源用量。跨层传递剩余时间，禁止将过期时间转换为无限等待。
+
+两参数 Admission 构造器默认允许 1024 个等待者。maxWaiters 为零时仅允许立即获取。满队列抛 AdmissionFullException，剩余时间耗尽抛 AdmissionTimeoutException。withPermit 仅限制获取时间，执行期限由上层负责。waiting、inUse 反映当前占用，rejections、timeouts、cancellations 分别统计拒绝、超时和已排队的取消。

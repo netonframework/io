@@ -45,7 +45,12 @@ class LookupHostTest {
             assertEquals(host, e.host)
             return@runReactor
         }
-        assertTrue(addrs.all { it.isIpv4 && it.ipBytes()[0] == 198.toByte() }, "resolved to $addrs")
+        assertTrue(addrs.isNotEmpty() && addrs.all {
+            // Dual-stack synthetic DNS uses the benchmark networks 198.18/15 and 2001:2::/48.
+            val ip = it.ipBytes()
+            if (it.isIpv4) ip[0] == 198.toByte() && (ip[1].toInt() and 0xfe) == 18
+            else ip.size == 16 && ip.copyOfRange(0, 6).contentEquals(byteArrayOf(0x20, 1, 0, 2, 0, 0))
+        }, "resolved to $addrs")
         println("SKIP unknownHost: resolver is a fake-IP proxy")
     }
 

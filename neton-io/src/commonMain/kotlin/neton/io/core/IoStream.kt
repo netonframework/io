@@ -47,6 +47,7 @@ class TimeoutException(message: String) : IoException(message)
  * - Optional operations are declared in [capabilities]; calling one that is not declared throws
  *   [UnsupportedOperationException] (a timeout of 0, meaning "none", is always accepted).
  */
+@MustUseReturnValues
 interface IoStream {
     /** Optional operations this stream supports (SPEC §28.6). */
     val capabilities: Set<StreamCapability> get() = emptySet()
@@ -55,6 +56,7 @@ interface IoStream {
     suspend fun read(dst: Buffer): Int
 
     /** Write all readable bytes from [src]; returns the number written. */
+    @IgnorableReturnValue
     suspend fun write(src: Buffer): Int
 
     suspend fun flush()
@@ -67,6 +69,7 @@ interface IoStream {
      * it contributed, so after an exception the caller can see what is still unsent. The default
      * writes the buffers one by one.
      */
+    @IgnorableReturnValue
     suspend fun writev(buffers: Array<Buffer>, count: Int = buffers.size): Long {
         var total = 0L
         for (i in 0 until count) if (buffers[i].readableBytes > 0) total += write(buffers[i])

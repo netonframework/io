@@ -119,6 +119,7 @@ val BATCH_SIZE: Int get() = udpBatchSize()
 /**
  * A UDP socket on the current reactor (SPEC §29.1). At most one [recv] and one [send] at a time; reactor thread only.
  */
+@MustUseReturnValues
 class UdpSocket internal constructor(
     private val fd: Int,
     private val reactor: Reactor,

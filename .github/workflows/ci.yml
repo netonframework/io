@@ -198,7 +198,7 @@ jobs:
         run: >
           ./gradlew --no-daemon --stacktrace
           :io:compileKotlinLinuxX64 :io:compileKotlinLinuxArm64
-          :io:compileKotlinMacosArm64 :io:compileKotlinMacosX64
+          :io:compileKotlinMacosArm64
           :io:compileKotlinIosArm64 :io:compileKotlinIosSimulatorArm64 :io:compileKotlinIosX64
           :io:compileKotlinAndroidNativeArm64 :io:compileKotlinAndroidNativeArm32
           :io:compileKotlinAndroidNativeX64 :io:compileKotlinAndroidNativeX86

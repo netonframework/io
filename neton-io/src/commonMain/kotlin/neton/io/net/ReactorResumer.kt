@@ -26,6 +26,7 @@ import kotlin.coroutines.resumeWithException
  *   the continuation in a slot, and let each path take it out of the slot on the reactor thread
  *   before resuming; cancellation handlers run on any thread and must post to the reactor first.
  */
+@MustUseReturnValues
 class ReactorResumer internal constructor(private val reactor: Reactor) {
     fun <T> resume(cont: Continuation<T>, value: T): Boolean {
         if (reactor.isOwnerThread()) {

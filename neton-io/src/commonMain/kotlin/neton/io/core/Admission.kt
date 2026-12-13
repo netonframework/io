@@ -2,6 +2,11 @@
 
 package neton.io.core
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.atomics.AtomicLong
@@ -20,14 +25,22 @@ import kotlin.time.TimeSource
  * longer than [acquireTimeoutMillis] fails the connection with [AdmissionTimeoutException]
  * (counted in [timeouts]), so queueing under overload has a limit.
  *
- * Every connection waits for at most one permit, so waiters ≤ connections: the queue is bounded
- * only when the server sets `maxConnections` > 0. Accepting is not paused by exhausted permits;
+ * At most [maxWaiters] contended acquisitions may wait. Limit connections separately. Accepting is not paused by exhausted permits;
  * `maxConnections` governs that separately. Use with a frame read rate (required by
  * [Framed.serveLoop] with admission): it bounds how long a permit holder may wait for the rest of
  * its request. Combines with [limitInFlight], which bounds calls being executed.
  */
-class Admission(val permits: Int, val acquireTimeoutMillis: Long) {
-    init { require(permits > 0 && acquireTimeoutMillis > 0) }
+@MustUseReturnValues
+class Admission(val permits: Int, val acquireTimeoutMillis: Long, val maxWaiters: Int) {
+    constructor(permits: Int, acquireTimeoutMillis: Long) : this(permits, acquireTimeoutMillis, 1024)
+    init { require(permits > 0 && acquireTimeoutMillis > 0 && maxWaiters >= 0) }
+
+    private val queued = AtomicLong(0)
+    private val refused = AtomicLong(0)
+    private val cancelled = AtomicLong(0)
+    val waiting: Long get() = queued.load()
+    val rejections: Long get() = refused.load()
+    val cancellations: Long get() = cancelled.load()
 
     private val sem = Semaphore(permits)
     private val timeoutCount = AtomicLong(0)
@@ -60,16 +73,55 @@ class Admission(val permits: Int, val acquireTimeoutMillis: Long) {
      * allocates nothing. A caller that got a permit must [release] it exactly once (in `finally`); a cancelled or
      * timed-out acquire holds none. Protocol servers use this with the rules in the class notes.
      */
-    suspend fun acquire() {
+    suspend fun acquire() = acquire(acquireTimeoutMillis.milliseconds)
+
+    suspend fun acquire(remaining: Duration) {
+        currentCoroutineContext().ensureActive()
+        val limit = minOf(remaining, acquireTimeoutMillis.milliseconds)
+        if (!limit.isPositive()) expire(0)
         if (sem.tryAcquire()) return
-        val start = TimeSource.Monotonic.markNow()
-        // A cancelled acquire (timeout or connection cancellation) does not keep a permit.
-        val got = withTimeoutOrNull(acquireTimeoutMillis) { sem.acquire() }
-        recordWait(start.elapsedNow().inWholeMicroseconds)
-        if (got == null) {
-            timeoutCount.addAndFetch(1L)
-            throw AdmissionTimeoutException(acquireTimeoutMillis)
+        while (true) {
+            val current = queued.load()
+            if (current >= maxWaiters) {
+                refused.addAndFetch(1)
+                throw AdmissionFullException()
+            }
+            if (queued.compareAndSet(current, current + 1)) break
         }
+        val start = TimeSource.Monotonic.markNow()
+        var acquired = false
+        var handedOff = false
+        try {
+            // A timeout may win after Semaphore.acquire returns but before the timed block returns.
+            withTimeoutOrNull(limit) {
+                sem.acquire()
+                acquired = true
+                true
+            } ?: expire(limit.inWholeMilliseconds)
+            currentCoroutineContext().ensureActive()
+            handedOff = true
+        } catch (cancel: CancellationException) {
+            cancelled.addAndFetch(1)
+            throw cancel
+        } finally {
+            if (acquired && !handedOff) sem.release()
+            queued.addAndFetch(-1)
+            recordWait(start.elapsedNow().inWholeMicroseconds)
+        }
+    }
+
+    private fun expire(millis: Long): Nothing {
+        timeoutCount.addAndFetch(1)
+        throw AdmissionTimeoutException(millis)
+    }
+
+    /** Limits permit acquisition. The caller owns the execution deadline. */
+    suspend fun <T> withPermit(
+        remaining: Duration = acquireTimeoutMillis.milliseconds,
+        block: suspend () -> T,
+    ): T {
+        acquire(remaining)
+        try { return block() } finally { release() }
     }
 
     private fun recordWait(us: Long) {
@@ -91,3 +143,5 @@ private const val WAIT_BUCKETS = 32
 
 /** A connection waited longer than [Admission.acquireTimeoutMillis] for a permit and is closed. */
 class AdmissionTimeoutException(waitedMillis: Long) : IoException("no admission permit within $waitedMillis ms")
+
+class AdmissionFullException : IoException("admission wait queue full")
