@@ -14,14 +14,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS kqueue
-            os: macos-26
-            task: macosArm64Test
-            driver: ""
-          - name: macOS poll
-            os: macos-26
-            task: macosArm64Test
-            driver: polling
           - name: Linux epoll
             os: ubuntu-latest
             task: linuxX64Test
@@ -96,7 +88,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macOS kqueue, os: macos-26, task: macosArm64Test, driver: "" }
           - { name: Linux epoll, os: ubuntu-latest, task: linuxX64Test, driver: epoll }
           - { name: Linux io_uring, os: ubuntu-latest, task: linuxX64Test, driver: iouring }
           - { name: Windows IOCP, os: windows-latest, task: mingwX64Test, driver: "" }
@@ -184,7 +175,7 @@ jobs:
           if-no-files-found: ignore
 
   build-all-targets:
-    name: compile + link (all targets)
+    name: macOS native tests, UDP probe and cross-compilation
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -194,7 +185,47 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
+      # One ARM64 allocation. Force both test tasks on every driver; Gradle
+      # does not model NETON_IO_DRIVER as an input to the native test task.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', 'gradle/libs.versions.toml') }}
+      - name: Test macOS kqueue
+        env:
+          NETON_IO_DRIVER: ""
+        run: ./gradlew :io:macosArm64Test --rerun :io-testkit:macosArm64Test --rerun --no-daemon --stacktrace --continue
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-macOS kqueue
+          path: |
+            */build/test-results/macosArm64Test/**
+            */build/reports/tests/macosArm64Test/**
+          if-no-files-found: error
+      - name: Test macOS poll
+        if: ${{ !cancelled() }}
+        env:
+          NETON_IO_DRIVER: polling
+        run: ./gradlew :io:macosArm64Test --rerun :io-testkit:macosArm64Test --rerun --no-daemon --stacktrace --continue
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results-macOS poll
+          path: |
+            */build/test-results/macosArm64Test/**
+            */build/reports/tests/macosArm64Test/**
+          if-no-files-found: error
+      - name: UDP probe (macOS kqueue)
+        if: ${{ !cancelled() }}
+        env:
+          NETON_IO_DRIVER: ""
+          NETON_IO_UDP_PROBE: "1"
+        run: |
+          ./gradlew :io:macosArm64Test --rerun --tests 'neton.io.net.UdpReceiveProbeTest' --no-daemon --stacktrace
+          grep -ho 'probe: [^<&]*' neton-io/build/test-results/*/*Probe*.xml | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Compile every target and link the Windows test binary
+        if: ${{ !cancelled() }}
         run: >
           ./gradlew --no-daemon --stacktrace
           :io:compileKotlinLinuxX64 :io:compileKotlinLinuxArm64
