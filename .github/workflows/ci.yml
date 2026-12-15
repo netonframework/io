@@ -194,7 +194,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Compile every target, link Windows and Android test binaries
+      - name: Compile every target and link the Windows test binary
         run: >
           ./gradlew --no-daemon --stacktrace
           :io:compileKotlinLinuxX64 :io:compileKotlinLinuxArm64
@@ -202,4 +202,25 @@ jobs:
           :io:compileKotlinIosArm64 :io:compileKotlinIosSimulatorArm64 :io:compileKotlinIosX64
           :io:compileKotlinAndroidNativeArm64 :io:compileKotlinAndroidNativeArm32
           :io:compileKotlinAndroidNativeX64 :io:compileKotlinAndroidNativeX86
-          :io:linkDebugTestMingwX64 :io:linkDebugTestAndroidNativeArm64
+          :io:linkDebugTestMingwX64
+
+  android-arm64-link:
+    # The Kotlin 2.5 macOS NDK ships Intel-only clang. Use the Linux x64
+    # toolchain for linking, retaining all Android compile tasks on macOS.
+    name: link Android ARM64 tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew --no-daemon --stacktrace :io:linkDebugTestAndroidNativeArm64
+      - name: Verify Android test executable
+        run: |
+          set -euo pipefail
+          binary=$(find neton-io/build/bin/androidNativeArm64/debugTest -type f -name '*.kexe' -print -quit)
+          readelf -h "$binary" | grep -E 'Machine: +AArch64'
+          readelf -l "$binary" | grep -F '/system/bin/linker64'

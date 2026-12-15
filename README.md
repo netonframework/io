@@ -142,3 +142,11 @@ the fd set grows. The read/write path is allocation-free — the socket fills an
 ## License
 
 [Apache License 2.0](LICENSE).
+
+### Android ARM64 test linking
+
+Run `./scripts/link-android-arm64.sh` from the checkout. On Apple Silicon with
+Kotlin 2.5.0 this uses the bundled host LLVM and Android API 21 libraries in a
+temporary directory without replacing the cached Intel NDK driver. CI links
+on Linux x64 and checks the ELF architecture and Android interpreter. This
+checks linking only. Execution requires an Android device or emulator.
