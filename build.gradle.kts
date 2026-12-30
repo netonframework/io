@@ -21,8 +21,8 @@ allprojects {
 // ---------- Maven Central publishing ----------
 //
 // Same convention as Neton (see its RELEASING.md): publications are laid out, signed, under
-// build/staging-repo by `publishAllPublicationsToStagingLocalRepository`, and that directory is
-// zipped and uploaded as one Central Portal bundle. Kotlin/Native artifacts are klibs; a consumer
+// build/staging-repo by `publishAllPublicationsToStagingLocalRepository`, then packaged by Neton
+// scripts/central-release.py with quota checks. Kotlin/Native artifacts are klibs; a consumer
 // must compile with the same Kotlin version as the publisher.
 val unpublished = setOf<String>()
 val pomDescriptions = mapOf(
@@ -72,7 +72,7 @@ subprojects {
         }
 
         publishing.repositories {
-            // Local file repository: the tree a Central Portal bundle is zipped from.
+            // Local file repository: staging only. Never zip the entire tree.
             maven {
                 name = "stagingLocal"
                 url = uri(rootProject.layout.buildDirectory.dir("staging-repo"))
