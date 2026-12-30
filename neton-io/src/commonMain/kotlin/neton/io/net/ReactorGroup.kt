@@ -11,6 +11,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import neton.io.core.ClosedException
+import neton.io.core.IoException
 import neton.io.core.IoStream
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicReference
@@ -226,13 +227,23 @@ class TcpServerGroup internal constructor(
     }
 
     private suspend fun acceptLoop(server: TcpServer, onFd: (Int) -> Unit) {
+        var failures = 0
         try {
             while (true) {
                 reserveSlot()
                 val fd = try {
                     if (closing.load() != 0) throw ClosedException("server closed")
                     server.acceptFd()
-                } catch (t: Throwable) { releaseSlot(); throw t }
+                } catch (t: Throwable) {
+                    releaseSlot()
+                    if (t !is IoException || !descriptorLimit(t.errno)) throw t
+                    // Yield the reactor so live connections can finish and free descriptors.
+                    if (closing.load() != 0) return
+                    delay(acceptBackoffMillis(failures))
+                    failures = minOf(failures + 1, 5)
+                    continue
+                }
+                failures = 0
                 // From accept until the handoff this loop owns the fd and the slot: a cancellation or a
                 // close while paused must give both back (SPEC §27.8). onFd takes them over.
                 var handedOff = false
@@ -505,3 +516,5 @@ internal fun startConnection(
 internal fun reportConnectionFault(t: Throwable) {
     writeStderrLine("neton-io: connection closed after error: " + (t.message ?: t.toString()))
 }
+
+internal fun acceptBackoffMillis(failures: Int): Long = 5L shl failures.coerceIn(0, 5)

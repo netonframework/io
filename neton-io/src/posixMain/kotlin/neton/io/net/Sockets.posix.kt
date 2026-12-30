@@ -34,7 +34,14 @@ internal actual fun setNonBlocking(fd: Int) {
 }
 
 @OptIn(ExperimentalForeignApi::class)
-internal actual fun acceptOne(listenFd: Int): Int = neton.io.posixshim.neton_accept(listenFd)
+internal actual fun acceptOne(listenFd: Int): Int {
+    val client = neton.io.posixshim.neton_accept(listenFd)
+    if (client < 0) {
+        val code = errno
+        if (descriptorLimit(code)) throw neton.io.core.IoException("accept: descriptor limit", code)
+    }
+    return client
+}
 
 @OptIn(ExperimentalForeignApi::class)
 internal actual fun closeFd(fd: Int) {
@@ -92,3 +99,5 @@ internal actual fun drainWakePipe(readFd: Int) = neton.io.posixshim.neton_drain(
 /** A write to [fd] (a pipe) must not raise SIGPIPE: Apple has F_SETNOSIGPIPE; elsewhere a no-op. */
 internal expect fun pipeNoSigpipe(fd: Int)
 
+
+internal actual fun descriptorLimit(code: Int): Boolean = code == platform.posix.EMFILE || code == platform.posix.ENFILE

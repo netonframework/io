@@ -59,3 +59,5 @@ internal expect fun signalWakePipe(writeFd: Int)
 
 /** Drain the pipe so the next signal is a fresh edge. */
 internal expect fun drainWakePipe(readFd: Int)
+
+internal expect fun descriptorLimit(code: Int): Boolean

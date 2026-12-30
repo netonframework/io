@@ -62,3 +62,5 @@ internal actual fun createWakePipe(): IntArray =
 internal actual fun signalWakePipe(writeFd: Int) = Unit
 
 internal actual fun drainWakePipe(readFd: Int) = Unit
+
+internal actual fun descriptorLimit(code: Int): Boolean = false // NIO does not expose a portable errno

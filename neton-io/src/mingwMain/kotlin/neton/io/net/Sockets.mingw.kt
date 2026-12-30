@@ -159,3 +159,5 @@ internal actual fun drainWakePipe(readFd: Int): Unit = memScoped {
     val buf = allocArray<kotlinx.cinterop.ByteVar>(64)
     while (recv(readFd.toSocket(), buf, 64, 0) > 0) { /* drain */ }
 }
+
+internal actual fun descriptorLimit(code: Int): Boolean = code == 10024 // WSAEMFILE
