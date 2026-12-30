@@ -155,7 +155,35 @@ static long long neton_sendv(int fd, void *const *bases, const int *lens, int co
     return (long long) sendmsg(fd, &msg, flags);
 }
 
-static int neton_accept(int fd) { return accept(fd, NULL, NULL); }
+/* Mixed kqueue/select hosts can keep accepted reactor sockets out of the
+ * low descriptor range. Opt in only when the process limit exceeds 1024.
+ * This does not change the descriptor passed to a select-based library. */
+static int neton_accept(int fd) {
+    int client = accept(fd, NULL, NULL);
+#ifdef __APPLE__
+    if (client >= 0 && client < FD_SETSIZE) {
+        const char *reserve = getenv("NETON_IO_RESERVE_SELECT_FDS");
+        if (reserve && strcmp(reserve, "1") == 0) {
+            int moved;
+            do { moved = fcntl(client, F_DUPFD_CLOEXEC, FD_SETSIZE); }
+            while (moved < 0 && errno == EINTR);
+            if (moved >= 0) {
+                close(client);
+                return moved;
+            }
+            /* EINVAL means the configured limit cannot reach FD_SETSIZE.
+             * For resource exhaustion shed this connection, not the reserve. */
+            if (errno != EINVAL) {
+                int saved = errno;
+                close(client);
+                errno = saved;
+                return -1;
+            }
+        }
+    }
+#endif
+    return client;
+}
 static int neton_getsockopt_int(int fd, int level, int opt, int *out) {
     socklen_t len = sizeof *out;
     return getsockopt(fd, level, opt, out, &len);
