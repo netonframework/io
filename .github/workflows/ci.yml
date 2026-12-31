@@ -235,6 +235,19 @@ jobs:
           :io:compileKotlinAndroidNativeX64 :io:compileKotlinAndroidNativeX86
           :io:linkDebugTestMingwX64
 
+      - name: Stage Maven test artifacts on manual runs
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          command -v gpg || brew install gnupg
+          bash scripts/maven-rehearsal.sh "$RUNNER_TEMP/io-evidence"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: io-test-only-${{ github.sha }}
+          path: ${{ runner.temp }}/io-evidence
+          if-no-files-found: error
+          retention-days: 7
+
   android-arm64-link:
     # The Kotlin 2.5 macOS NDK ships Intel-only clang. Use the Linux x64
     # toolchain for linking, retaining all Android compile tasks on macOS.
