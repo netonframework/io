@@ -64,11 +64,10 @@ import neton.io.uring.neton_uring_register_sparse_files
 import neton.io.uring.neton_uring_update_file
 import neton.io.uring.NETON_POLLIN
 import neton.io.uring.NETON_POLLOUT
-import neton.io.uring.neton_array_at
 import neton.io.uring.neton_cqe_at
 import neton.io.uring.neton_io_uring_params
 import neton.io.uring.neton_load32
-import neton.io.uring.neton_sqe_at
+import neton.io.uring.neton_try_prep
 import neton.io.uring.neton_store32
 import neton.io.uring.neton_uring_enter
 import neton.io.uring.neton_uring_setup
@@ -207,8 +206,10 @@ internal class UringReactor : Reactor() {
     // EAGAIN → arm poll → wake → recv" with "wake → recv → CQE" inside the kernel, and no recv SQE.
     // NETON_IO_URING_MULTISHOT=0 disables it (A/B); NETON_IO_URING_BUFS / _BUFSZ size the pool.
     private val multishot: Boolean
+    override val detachedReceiveOnClose: Boolean get() = multishot
     private val bufCount: Int
     private val bufSize: Int
+    private var providedRing: COpaquePointer? = null
     private var bufBase: CPointer<ByteVar>? = null
     private var freeBufs = 0
     // per fd: queue of completed chunks (bid shl 32 | len), the parked reader, terminal state
@@ -279,7 +280,9 @@ internal class UringReactor : Reactor() {
 
     /** Give pool buffer [bid] back to the kernel (one SQE, no syscall of its own). */
     private fun reprovide(bid: Int) {
-        prepSqe(NETON_IORING_OP_PROVIDE_BUFFERS, 1, (bufBase!! + bid * bufSize)!!.toLong(), bufSize, 0, controlUd(), off = bid.toULong(), bufGroup = BUF_GROUP)
+        val ring = providedRing
+        if (ring != null) neton.io.uring.neton_pbuf_put(ring, bufBase!!, bufSize, bid, bufCount)
+        else prepSqe(NETON_IORING_OP_PROVIDE_BUFFERS, 1, (bufBase!! + bid * bufSize)!!.toLong(), bufSize, 0, controlUd(), off = bid.toULong(), bufGroup = BUF_GROUP)
         freeBufs++
         if (starvedCount > 0) { val f = starved[--starvedCount]; if (!msArmed[f] && !msEof[f]) armMultishot(f) }
     }
@@ -298,6 +301,16 @@ internal class UringReactor : Reactor() {
     /** A CQE for a multishot recv slot: queue the chunk (or record EOF/error), keep or drop the arm, wake the reader. */
     private fun onMultishotCqe(idx: Int, slot: Slot, res: Int, flags: UInt) {
         val fd = slot.fd
+        // A closing socket leaves its slot live until the final CQE. The numeric fd
+        // may already refer to another connection. Only recycle kernel-owned buffers.
+        if (fd < 0) {
+            if ((flags and NETON_IORING_CQE_F_BUFFER.toUInt()) != 0u) {
+                freeBufs--
+                reprovide((flags shr NETON_IORING_CQE_BUFFER_SHIFT).toInt())
+            }
+            if ((flags and NETON_IORING_CQE_F_MORE.toUInt()) == 0u) releaseSlot(idx, slot)
+            return
+        }
         if (res > 0 && (flags and NETON_IORING_CQE_F_BUFFER.toUInt()) != 0u) {
             freeBufs--
             rqPush(fd, (flags shr NETON_IORING_CQE_BUFFER_SHIFT).toInt(), res)
@@ -338,10 +351,11 @@ internal class UringReactor : Reactor() {
                 msPaused[fd] = false
                 if (!msArmed[fd] && !msEof[fd]) armMultishot(fd)
             }
-            dst.reserve(len, bufferPool)
-            val pin = pinFor(fd, dst.backingArray())
-            memcpy(pin.pinned.addressOf(dst.writerIndex()), bufBase!! + bid * bufSize, len.convert())
-            dst.commitWrite(len)
+            dst.appendReceived(len, bufferPool) { bytes, start ->
+                val cached = pinRefs.getOrNull(fd)
+                val pin = if (cached != null && cached.array === bytes) cached else pinFor(fd, bytes)
+                memcpy(pin.pinned.addressOf(start), bufBase!! + bid * bufSize, len.convert())
+            }
             reprovide(bid)
             sizer.onRead(len)
             return len
@@ -414,11 +428,18 @@ internal class UringReactor : Reactor() {
     }
 
     /** Before parking on [fd]: refuse if already cancelled, and make sure cancellation can wake us. */
-    private fun watchCancellation(fd: Int, cont: Continuation<*>) {
+    @Suppress("NOTHING_TO_INLINE")
+    private inline fun watchCancellation(fd: Int, cont: Continuation<*>) {
         val job = cont.context[Job] ?: return
+        // A registered job can already be cancelled while the reactor still
+        // has its callback queued. Always check its current state first.
         if (!job.isActive) throw job.getCancellationException()
+        if (fd < watchJobA.size && (watchJobA[fd] === job || watchJobB[fd] === job)) return
+        registerCancellation(fd, job)
+    }
+
+    private fun registerCancellation(fd: Int, job: Job) {
         ensureWatch(fd)
-        if (watchJobA[fd] === job || watchJobB[fd] === job) return
         val handle = job.invokeOnCompletion(onCancelling = true, invokeImmediately = false) { cause ->
             // Also called when the job completes normally (cause == null): nothing is parked then, and
             // building a cancellation exception (a stack walk) per completed job cost a request's worth
@@ -611,19 +632,24 @@ internal class UringReactor : Reactor() {
             val base = malloc((bufCount.toLong() * bufSize).convert())?.reinterpret<ByteVar>()
             if (base != null) {
                 bufBase = base
-                val ud = controlUd()
-                prepSqe(NETON_IORING_OP_PROVIDE_BUFFERS, bufCount, base.toLong(), bufSize, 0, ud, off = 0uL, bufGroup = BUF_GROUP)
-                neton_uring_enter(ringFd, pending(), 1u, NETON_IORING_ENTER_GETEVENTS.toUInt())
-                // Reap by hand: the CQE for `ud` tells whether the kernel accepted the pool.
-                val mask = neton_load32(cqBase, cqMaskOff)
-                var head = neton_load32(cqBase, cqHeadOff)
-                val tail = neton_load32(cqBase, cqTailOff)
-                while (head != tail) {
-                    val cqe = neton_cqe_at(cqBase, cqesOff, head and mask)!!.pointed
-                    if (cqe.user_data == ud) ok = cqe.res >= 0
-                    head += 1u
+                if (getenv("NETON_IO_URING_PBUF")?.toKString() == "1")
+                    providedRing = neton.io.uring.neton_pbuf_open(ringFd, BUF_GROUP, base, bufSize, bufCount)
+                if (providedRing != null) ok = true
+                else {
+                    val ud = controlUd()
+                    prepSqe(NETON_IORING_OP_PROVIDE_BUFFERS, bufCount, base.toLong(), bufSize, 0, ud, off = 0uL, bufGroup = BUF_GROUP)
+                    neton_uring_enter(ringFd, pending(), 1u, NETON_IORING_ENTER_GETEVENTS.toUInt())
+                    // Reap by hand: the CQE for `ud` tells whether the kernel accepted the pool.
+                    val mask = neton_load32(cqBase, cqMaskOff)
+                    var head = neton_load32(cqBase, cqHeadOff)
+                    val tail = neton_load32(cqBase, cqTailOff)
+                    while (head != tail) {
+                        val cqe = neton_cqe_at(cqBase, cqesOff, head and mask)!!.pointed
+                        if (cqe.user_data == ud) ok = cqe.res >= 0
+                        head += 1u
+                    }
+                    neton_store32(cqBase, cqHeadOff, tail)
                 }
-                neton_store32(cqBase, cqHeadOff, tail)
                 if (!ok) { free(base); bufBase = null }
             }
         }
@@ -647,36 +673,17 @@ internal class UringReactor : Reactor() {
 
     private fun prepSqe(opcode: Int, fd: Int, addr: Long, len: Int, opFlags: Int, ud: ULong,
                         off: ULong = 0uL, sqeFlags: Int = 0, ioprio: Int = 0, bufGroup: Int = 0): ULong {
-        // Make room if the SQ is full: submit pending SQEs so the kernel consumes them (advancing
-        // sq_head). Loop because a submit may be partial; reap if the CQ is full and blocks submits.
-        while (pending() >= sqEntries) {
-            val n = neton_uring_enter(ringFd, pending(), 0u, 0u)
-            if (n < 0) reap()
-        }
-        val tail = neton_load32(sqBase, sqTailOff)
-        val mask = neton_load32(sqBase, sqMaskOff)
-        val index = tail and mask
-        val sqePtr = neton_sqe_at(sqes, index)!!
-        memset(sqePtr, 0, SIZEOF_SQE.convert())
-        val sqe = sqePtr.pointed
-        sqe.opcode = opcode.toUByte()
-        sqe.fd = fd
-        sqe.addr = addr.toULong()
-        sqe.len = len.toUInt()
-        sqe.op_flags = opFlags.toUInt()
-        sqe.off = off
         // SPEC §24.8: a registered stream socket is referenced by its table slot (slot == fd).
         var flags = sqeFlags
         if (fixedCap > 0 && fd in 0 until fixedCap && fixedFd[fd] &&
             (opcode == NETON_IORING_OP_RECV || opcode == NETON_IORING_OP_SEND || opcode == NETON_IORING_OP_SENDMSG || opcode == NETON_IORING_OP_READ)) {
             flags = flags or NETON_IOSQE_FIXED_FILE.toInt()
         }
-        sqe.flags = flags.toUByte()
-        sqe.ioprio = ioprio.toUShort()
-        sqe.buf_index = bufGroup.toUShort()      // union with buf_group in the UAPI
-        sqe.user_data = ud
-        neton_array_at(sqBase, sqArrayOff, index)!!.pointed.value = index
-        neton_store32(sqBase, sqTailOff, tail + 1u)
+        // Keep submission, retry and CQ handling on the reactor thread.
+        while (neton_try_prep(sqBase, sqes, sqHeadOff, sqTailOff, sqMaskOff, sqArrayOff,
+                sqEntries, opcode, fd, addr, len, opFlags, ud, off, flags, ioprio, bufGroup) == 0) {
+            if (neton_uring_enter(ringFd, pending(), 0u, 0u) < 0) reap()
+        }
         return ud
     }
 
@@ -919,7 +926,8 @@ internal class UringReactor : Reactor() {
             val slot = slots[i] ?: continue
             if (!slot.live || slot.fd != fd) continue
             if (slot.cont == null && !slot.multishot) continue
-            if (!slot.multishot) when {
+            if (slot.multishot) slot.fd = -1
+            else when {
                 // A read / send already being aborted keeps its cause (e.g. the caller's cancellation).
                 slot.readBuf != null -> if (slot.readAbort == null) slot.readAbort = ClosedException()
                 slot.sendBuf != null -> if (slot.sendAbort == null) slot.sendAbort = ClosedException()
@@ -930,11 +938,14 @@ internal class UringReactor : Reactor() {
         if (multishot && fd < msArmed.size) {
             // The armed multishot op is cancelled above like any slot (its CQE releases the slot);
             // chunks nobody read go back to the pool; the parked reader fails like any other waiter.
+            // Remove from starvation list before returning buffers (which can rearm).
+            msArmed[fd] = false
+            msUd[fd] = 0
+            var i = 0
+            while (i < starvedCount) { if (starved[i] == fd) starved[i] = starved[--starvedCount] else i++ }
             while (rqCount[fd] > 0) reprovide((rqPop(fd) shr 32).toInt())
             msEof[fd] = false; msErr[fd] = 0; rqBytes[fd] = 0; msPaused[fd] = false
             if (readers[fd] != null) finishMsRead(fd, 0, ClosedException())
-            var i = 0
-            while (i < starvedCount) { if (starved[i] == fd) starved[i] = starved[--starvedCount] else i++ }
         }
         forgetWatches(fd)
         retirePin(fd)
@@ -1098,7 +1109,8 @@ internal class UringReactor : Reactor() {
         munmap(cqBase, cqMapLen.convert())
         munmap(sqBase, sqMapLen.convert())
         nativeHeap.free(timeoutSpec.ptr.rawValue)
-        bufBase?.let { free(it) }
+        providedRing?.let { munmap(it, (16L * bufCount).convert()) }
+        if (liveOps == 0) bufBase?.let { free(it) }
         closeWakePipe()
     }
 

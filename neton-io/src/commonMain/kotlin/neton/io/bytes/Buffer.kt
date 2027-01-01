@@ -220,6 +220,15 @@ class Buffer private constructor(
     /** Ensure at least [min] writable bytes and return the writable capacity now available. */
     fun reserve(min: Int): Int = reserve(min, null)
 
+    // Synchronous, non-escaping fill. Publish the new index only after the copy.
+    internal inline fun appendReceived(length: Int, pool: BufferPool?, fill: (ByteArray, Int) -> Unit) {
+        require(length > 0 && length <= Int.MAX_VALUE - writerIndex)
+        ensureWritable(length, pool)
+        val start = writerIndex
+        fill(array, start)
+        writerIndex = start + length
+    }
+
     internal fun reserve(min: Int, pool: BufferPool?): Int {
         ensureWritable(min, pool)
         return array.size - writerIndex

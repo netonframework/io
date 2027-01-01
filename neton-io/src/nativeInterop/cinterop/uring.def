@@ -107,6 +107,34 @@ static uint32_t* neton_array_at(void* sq_base, uint32_t array_off, unsigned idx)
     return &((uint32_t*)((char*)sq_base + array_off))[idx];
 }
 
+/* Single issuer. Return zero without touching the ring if full. Publish only
+   after both the complete descriptor and its index have been initialized. */
+static int neton_try_prep(void *base, void *sqes, uint32_t head_off, uint32_t tail_off,
+        uint32_t mask_off, uint32_t array_off, uint32_t entries, int opcode, int fd,
+        int64_t addr, int len, int op_flags, uint64_t ud, uint64_t off, int flags,
+        int ioprio, int group) {
+    uint32_t *head = (uint32_t*)((char*)base + head_off);
+    uint32_t *tail = (uint32_t*)((char*)base + tail_off);
+    uint32_t t = __atomic_load_n(tail, __ATOMIC_RELAXED);
+    if (t - __atomic_load_n(head, __ATOMIC_ACQUIRE) >= entries) return 0;
+    uint32_t index = t & neton_load32(base, mask_off);
+    struct neton_io_uring_sqe *sqe = neton_sqe_at(sqes, index);
+    __builtin_memset(sqe, 0, sizeof(*sqe));
+    sqe->opcode = opcode;
+    sqe->fd = fd;
+    sqe->flags = flags;
+    sqe->addr = addr;
+    sqe->len = len;
+    sqe->op_flags = op_flags;
+    sqe->off = off;
+    sqe->ioprio = ioprio;
+    sqe->buf_index = group;
+    sqe->user_data = ud;
+    *neton_array_at(base, array_off, index) = index;
+    __atomic_store_n(tail, t + 1u, __ATOMIC_RELEASE);
+    return 1;
+}
+
 /* ---- registered files (SPEC §24.8): SQEs reference sockets by table index, sparing the kernel a
    file lookup and reference count per operation. ---- */
 #include <stdlib.h>
@@ -137,4 +165,34 @@ static int neton_uring_update_file(int ring, unsigned slot, int fd) {
     u.offset = slot; u.resv = 0; u.fds = (uint64_t)(uintptr_t) &f;
     long rc = syscall(NETON_NR_io_uring_register, ring, NETON_IORING_REGISTER_FILES_UPDATE, &u, 1);
     return rc < 0 ? -errno : (int) rc;
+}
+
+/* Linux 6.5+ kernel-mapped provided-buffer ring. Slot zero's last
+ * halfword is the shared producer tail, never overwrite it with a struct copy. */
+struct neton_pbuf { uint64_t addr; uint32_t len; uint16_t bid, tail; };
+struct neton_pbuf_reg { uint64_t addr; uint32_t count; uint16_t group, flags; uint64_t reserved[3]; };
+static void neton_pbuf_put(void *mem, void *base, int len, int bid, int count) {
+    struct neton_pbuf *r = mem;
+    uint16_t tail = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
+    struct neton_pbuf *b = r + (tail & (count-1));
+    b->addr = (uintptr_t)base + (size_t)bid * len;
+    b->len = len;
+    b->bid = bid;
+    __atomic_store_n(&r->tail, (uint16_t)(tail+1), __ATOMIC_RELEASE);
+}
+static void *neton_pbuf_open(int fd, int group, void *base, int len, int count) {
+    if (len <= 0 || count < 1 || count > 32768 || (count & (count-1))) return 0;
+    struct neton_pbuf_reg reg = {0};
+    reg.group = group; reg.count = count; reg.flags = 1;
+    if (syscall(NETON_NR_io_uring_register, fd, 22, &reg, 1) < 0) return 0;
+    void *mem = mmap(0, count*sizeof(struct neton_pbuf), PROT_READ|PROT_WRITE,
+                     MAP_SHARED, fd, (off_t)(0x80000000ULL | ((uint64_t)group << 16)));
+    if (mem == MAP_FAILED) {
+        struct neton_pbuf_reg undo = {0};
+        undo.group = group;
+        syscall(NETON_NR_io_uring_register, fd, 23, &undo, 1);
+        return 0;
+    }
+    for (int i=0; i<count; ++i) neton_pbuf_put(mem, base, len, i, count);
+    return mem;
 }

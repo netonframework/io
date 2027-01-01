@@ -335,6 +335,7 @@ internal abstract class Reactor : CoroutineDispatcher(), Delay {
     abstract fun closeStream(fd: Int)
 
     /** A stream over [fd] now exists on this reactor: register persistent interest if the driver has it (SPEC §17). */
+    open val detachedReceiveOnClose: Boolean get() = false
     open fun registerStream(fd: Int) {}
 
     final override fun dispatch(context: CoroutineContext, block: Runnable) {
@@ -614,6 +615,10 @@ internal class FixedReadSize(private val size: Int) : ReadSizer {
 }
 
 /** [neton.io.core.IoStream] over a fd, delegating every operation to the [Reactor]. */
+/** True only for native sockets whose receive completions are isolated across fd reuse. */
+fun neton.io.core.IoStream.hasDetachedReceiveOnClose(): Boolean =
+    this is ReactorStream && detachedReceiveOnClose
+
 internal class ReactorStream(
     internal val fd: Int,
     private val reactor: Reactor,
@@ -624,6 +629,7 @@ internal class ReactorStream(
     override val capabilities: Set<neton.io.core.StreamCapability> get() = SOCKET_STREAM_CAPABILITIES
 
     private var closed = false
+    internal val detachedReceiveOnClose: Boolean get() = reactor.detachedReceiveOnClose
     internal val isClosed: Boolean get() = closed
 
     // SPEC §23.2 timeouts (ms, 0 = off) and the deadlines they produce, in reactor-clock ms.
