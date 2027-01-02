@@ -182,7 +182,11 @@ internal class UringReactor : Reactor() {
         return idx
     }
 
-    private fun releaseSlot(idx: Int, slot: Slot) {
+    private fun releaseSlot(idx: Int, slot: Slot) = resetSlot(idx, slot)
+
+    // Share all cleanup invariants, including vectored pins, with the ordinary release path.
+    @Suppress("NOTHING_TO_INLINE")
+    private inline fun resetSlot(idx: Int, slot: Slot) {
         if (slot.readBuf != null) readBusy[slot.fd] = false
         if (slot.sendBuf != null) writeBusy[slot.fd] = false
         slot.live = false; slot.cont = null; slot.pin = null; slot.fd = -1; slot.multishot = false; slot.isWrite = false
@@ -279,12 +283,18 @@ internal class UringReactor : Reactor() {
     }
 
     /** Give pool buffer [bid] back to the kernel (one SQE, no syscall of its own). */
-    private fun reprovide(bid: Int) {
+    @Suppress("NOTHING_TO_INLINE")
+    private inline fun reprovide(bid: Int) {
         val ring = providedRing
         if (ring != null) neton.io.uring.neton_pbuf_put(ring, bufBase!!, bufSize, bid, bufCount)
-        else prepSqe(NETON_IORING_OP_PROVIDE_BUFFERS, 1, (bufBase!! + bid * bufSize)!!.toLong(), bufSize, 0, controlUd(), off = bid.toULong(), bufGroup = BUF_GROUP)
+        else provideBySqe(bid)
         freeBufs++
         if (starvedCount > 0) { val f = starved[--starvedCount]; if (!msArmed[f] && !msEof[f]) armMultishot(f) }
+    }
+
+    private fun provideBySqe(bid: Int) {
+        prepSqe(NETON_IORING_OP_PROVIDE_BUFFERS, 1, (bufBase!! + bid * bufSize)!!.toLong(), bufSize, 0,
+            controlUd(), off = bid.toULong(), bufGroup = BUF_GROUP)
     }
 
     private fun armMultishot(fd: Int) {
@@ -342,27 +352,31 @@ internal class UringReactor : Reactor() {
     }
 
     /** The next queued chunk copied into [dst] (its length), -1 at EOF, or [NOTHING_QUEUED]; throws a recorded error. */
-    private fun msTake(fd: Int, dst: Buffer, sizer: ReadSizer): Int {
-        if (rqCount[fd] > 0) {
-            val e = rqPop(fd)
-            val bid = (e shr 32).toInt(); val len = (e and 0xFFFF_FFFFL).toInt()
-            rqBytes[fd] -= len
-            if (msPaused[fd] && rqBytes[fd] < maxQueuedPerConn / 2) {
-                msPaused[fd] = false
-                if (!msArmed[fd] && !msEof[fd]) armMultishot(fd)
-            }
-            dst.appendReceived(len, bufferPool) { bytes, start ->
-                val cached = pinRefs.getOrNull(fd)
-                val pin = if (cached != null && cached.array === bytes) cached else pinFor(fd, bytes)
-                memcpy(pin.pinned.addressOf(start), bufBase!! + bid * bufSize, len.convert())
-            }
-            reprovide(bid)
-            sizer.onRead(len)
-            return len
-        }
+    @Suppress("NOTHING_TO_INLINE")
+    private inline fun msTake(fd: Int, dst: Buffer, sizer: ReadSizer): Int {
+        if (rqCount[fd] > 0) return copyQueued(fd, dst, sizer)
         if (msEof[fd]) return -1
         if (msErr[fd] != 0) { val e = msErr[fd]; msErr[fd] = 0; throw IoException("io_uring recv failed: ${errnoMessage(e)}", e) }
         return NOTHING_QUEUED
+    }
+
+    // No buffer or pin access on the common empty-queue path to msPark.
+    private fun copyQueued(fd: Int, dst: Buffer, sizer: ReadSizer): Int {
+        val e = rqPop(fd)
+        val bid = (e shr 32).toInt(); val len = (e and 0xFFFF_FFFFL).toInt()
+        rqBytes[fd] -= len
+        if (msPaused[fd] && rqBytes[fd] < maxQueuedPerConn / 2) {
+            msPaused[fd] = false
+            if (!msArmed[fd] && !msEof[fd]) armMultishot(fd)
+        }
+        dst.appendReceived(len, bufferPool) { bytes, start ->
+            val cached = pinRefs.getOrNull(fd)
+            val pin = if (cached != null && cached.array === bytes) cached else pinFor(fd, bytes)
+            memcpy(pin.pinned.addressOf(start), bufBase!! + bid * bufSize, len.convert())
+        }
+        reprovide(bid)
+        sizer.onRead(len)
+        return len
     }
 
     // The multishot op stays armed across a cancelled read; only the parked reader is woken.
@@ -834,8 +848,7 @@ internal class UringReactor : Reactor() {
         }
         val total = slot.sendTotal
         slot.pin?.let { it.refs--; it.release() }
-        releaseSlot(idx, slot)
-        if (cont == null) return
+        resetSlot(idx, slot)
         if (res < 0) enqueueResumeInt(cont, 0, IoException("io_uring send failed: ${errnoMessage(-res)}", -res))
         else enqueueResumeInt(cont, total)
     }
