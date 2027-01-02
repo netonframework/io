@@ -28,11 +28,16 @@ internal class TimerWheel(private val tickMs: Long = 10, private val slots: Int 
     var nextDueMs = Long.MAX_VALUE
         private set
 
-    fun schedule(node: WheelNode, dueMs: Long) {
-        if (node.wheelSlot >= 0) {
-            if (dueMs >= node.wheelDueMs) return        // already due no later than asked
-            unlink(node)
-        }
+    // The reactor owns the wheel. Activity usually advances a deadline, so
+    // retain the earlier wakeup without entering the linked-list update.
+    @Suppress("NOTHING_TO_INLINE")
+    inline fun schedule(node: WheelNode, dueMs: Long) {
+        if (node.wheelSlot >= 0 && dueMs >= node.wheelDueMs) return
+        insertOrAdvance(node, dueMs)
+    }
+
+    private fun insertOrAdvance(node: WheelNode, dueMs: Long) {
+        if (node.wheelSlot >= 0) unlink(node)
         // A deadline already behind the last scanned tick goes into that tick's slot: the next scan
         // starts there, so it fires on the next tick instead of one full revolution later.
         var dueTick = dueMs / tickMs
