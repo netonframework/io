@@ -250,16 +250,31 @@ class Buffer private constructor(
     }
 
     /** Consume [n] readable bytes drained directly from the backing array. */
-    fun consume(n: Int) = consume(n, null)
+    fun consume(n: Int) = advanceReader(n)
 
-    internal fun consume(n: Int, pool: BufferPool?) {
-        require(n in 0..readableBytes)
-        readerIndex += n
-        resetIfDrained(pool)
+    @Suppress("UNUSED_PARAMETER")
+    internal fun consume(n: Int, pool: BufferPool?) = advanceReader(n)
+
+    // A drained, exclusively owned array remains pinned for reuse. Keep the
+    // reference-changing path out of the ordinary index update.
+    @Suppress("NOTHING_TO_INLINE")
+    private inline fun advanceReader(n: Int) {
+        val pos = readerIndex
+        val end = writerIndex
+        require(n in 0..(end - pos))
+        if (pos + n != end) {
+            readerIndex = pos + n
+        } else {
+            readerIndex = 0
+            writerIndex = 0
+            if (sharedOrBorrowed) detachAfterDrain()
+        }
     }
 
+    private fun detachAfterDrain() = leaveArray()
+
     /** The drivers' write path: consume [n] sent bytes (same as [consume]; kept for the drivers' call sites). */
-    internal fun consumeSent(n: Int) = consume(n, null)
+    internal fun consumeSent(n: Int) = advanceReader(n)
 
     // A drained buffer keeps its array (SPEC §24): handing it back on every drain made each request
     // take a different array from the pool, and each new array needs a new pin (an allocation).
